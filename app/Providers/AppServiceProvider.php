@@ -29,7 +29,12 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         RateLimiter::for('api-login', function (Request $request) {
-            return Limit::perMinute(5)->by(Str::transliterate(Str::lower((string) $request->input('email'))).'|'.$request->ip());
+            // Corre antes de la validación: un email que no es texto (arreglo u
+            // objeto) no se convierte a string; la validación lo rechaza con 422.
+            $email = $request->input('email');
+            $email = is_string($email) ? Str::transliterate(Str::lower($email)) : '';
+
+            return Limit::perMinute(5)->by($email.'|'.$request->ip());
         });
 
         RateLimiter::for('api-two-factor', function (Request $request) {

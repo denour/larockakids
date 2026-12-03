@@ -35,8 +35,11 @@ class AuthController extends Controller
 
         $user = User::where('email', $credentials['email'])->first();
 
-        // Mismo mensaje exista o no la cuenta: no revelar qué correos están registrados.
-        if (! $user || ! Hash::check($credentials['password'], $user->password)) {
+        // Mismo mensaje y mismo trabajo bcrypt exista o no la cuenta: no revelar
+        // qué correos están registrados (ni por la respuesta ni por el tiempo).
+        $passwordMatches = Hash::check($credentials['password'], $user ? $user->password : $this->dummyPasswordHash());
+
+        if (! $user || ! $passwordMatches) {
             return response()->json(['message' => 'Credenciales incorrectas.'], 422);
         }
 
@@ -99,7 +102,8 @@ class AuthController extends Controller
             && (int) Cache::get($failuresKey, 0) < self::CHALLENGE_MAX_FAILURES;
         $user = $isAlive ? User::find($pending['user_id']) : null;
 
-        if (! $user) {
+        // Si el 2FA se apagó después del login, no hay secreto ni códigos contra qué validar.
+        if (! $user || ! $user->hasEnabledTwoFactorAuthentication()) {
             return response()->json(['message' => 'El reto expiró. Vuelve a iniciar sesión.'], 422);
         }
 
@@ -204,6 +208,19 @@ class AuthController extends Controller
             'name' => $user->name,
             'email' => $user->email,
         ];
+    }
+
+    /**
+     * Hash bcrypt de una contraseña al azar, con el costo configurado, contra el
+     * que se verifica cuando el correo no existe. Se guarda en caché (por costo)
+     * para no pagar un Hash::make extra en cada petición.
+     */
+    private function dummyPasswordHash(): string
+    {
+        return Cache::rememberForever(
+            'api-login:dummy-password-hash:'.config('hashing.bcrypt.rounds'),
+            fn (): string => Hash::make(Str::random(40)),
+        );
     }
 
     private function challengeKey(string $challenge): string

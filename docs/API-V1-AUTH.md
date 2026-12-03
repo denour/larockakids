@@ -21,6 +21,8 @@ cubre solo autenticación y permisos; los endpoints de cada recurso van en la si
   vence a los **30 días**; abilities = `['*']`.
   (Hoy todo usuario del panel es administrador — `canAccessPanel()` devuelve true —
   así que un usuario no tiene permisos más finos que dar. Si se agregan roles, aquí se recortan.)
+- Los tokens personales vencidos se borran una vez al día (`model:prune`); los de app
+  nunca se borran solos.
 - En una petición con token personal, `ApiKeyAuth` además autentica al usuario
   (`auth()->user()` devuelve al dueño). Si el token es personal y su usuario ya no existe → 401.
 

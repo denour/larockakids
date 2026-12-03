@@ -2,6 +2,8 @@
 
 use App\Models\ApiToken;
 use App\Models\User;
+use Illuminate\Hashing\HashManager;
+use Illuminate\Support\Facades\Hash;
 
 // Contrato: docs/API-V1-AUTH.md §3 — POST /login, POST /logout, GET /me.
 
@@ -89,6 +91,59 @@ test('un correo que no existe da exactamente la misma respuesta que una contrase
     expect(ApiToken::count())->toBe(0);
 });
 
+/**
+ * Reemplaza el hasher de la app por uno idéntico que además anota el hash
+ * contra el que se verificó cada contraseña. No cambia ningún resultado.
+ */
+function recordPasswordChecks(): HashManager
+{
+    $recorder = new class(app()) extends HashManager
+    {
+        /** @var list<string|null> */
+        public array $checkedHashes = [];
+
+        public function check(#[\SensitiveParameter] $value, $hashedValue, array $options = []): bool
+        {
+            $this->checkedHashes[] = $hashedValue;
+
+            return parent::check($value, $hashedValue, $options);
+        }
+    };
+
+    Hash::swap($recorder);
+
+    return $recorder;
+}
+
+// Sin esto el tiempo de respuesta delata qué correos existen: con una cuenta
+// real se paga bcrypt, con un correo inventado se responde al instante. Se
+// mide el trabajo (las verificaciones bcrypt), no el reloj: medir el reloj es flaky.
+test('un correo que no existe paga la misma verificación bcrypt que una contraseña incorrecta', function () {
+    $user = User::factory()->create();
+    $hasher = recordPasswordChecks();
+
+    apiLogin($this, $user->email, 'no-es-la-contraseña')->assertUnprocessable();
+    $wrongPasswordChecks = $hasher->checkedHashes;
+    expect($wrongPasswordChecks)->toBe([$user->password]);
+
+    $hasher->checkedHashes = [];
+    apiLogin($this, 'nadie-registrado@example.com', 'no-es-la-contraseña')
+        ->assertUnprocessable()
+        ->assertExactJson(['message' => 'Credenciales incorrectas.']);
+
+    expect($hasher->checkedHashes)->toHaveCount(count($wrongPasswordChecks));
+
+    // Un hash vacío no cuenta: BcryptHasher::check() devuelve false al instante
+    // sin calcular nada. Y uno de costo menor que el configurado sale más barato
+    // que el de una cuenta real, así que el tiempo vuelve a delatar el correo.
+    foreach ($hasher->checkedHashes as $dummyHash) {
+        expect($dummyHash)->toBeString()->not->toBe('');
+        $info = password_get_info($dummyHash);
+        expect($info['algoName'])->toBe('bcrypt');
+        expect($info['options']['cost'])->toBeGreaterThanOrEqual((int) config('hashing.bcrypt.rounds'));
+    }
+});
+
 test('un usuario con 2FA y contraseña incorrecta no recibe reto', function () {
     [$user] = userWithTwoFactor('authenticator');
 
@@ -121,6 +176,24 @@ test('el login rechaza datos con formato inválido', function (array $overrides,
     'sin nombre de dispositivo' => [['device_name' => null], 'device_name'],
     'nombre de dispositivo vacío' => [['device_name' => ''], 'device_name'],
     'nombre de dispositivo de 101 caracteres' => [['device_name' => str_repeat('a', 101)], 'device_name'],
+]);
+
+// El límite de login (AppServiceProvider) arma su llave con el correo antes de
+// que corra la validación; un correo que no es texto no puede tumbarlo.
+test('un correo que no es texto da 422 de validación en email, no un 500', function (array $email) {
+    $this->postJson('/api/v1/auth/login', [
+        'email' => $email,
+        'password' => 'password',
+        'device_name' => API_TEST_DEVICE,
+    ])
+        ->assertUnprocessable()
+        ->assertOnlyJsonValidationErrors('email');
+
+    expect(ApiToken::count())->toBe(0);
+})->with([
+    'lista con un correo' => [['a@b.c']],
+    'objeto JSON' => [['correo' => 'a@b.c']],
+    'lista vacía' => [[]],
 ]);
 
 test('un nombre de dispositivo de exactamente 100 caracteres se acepta', function () {

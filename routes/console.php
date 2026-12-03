@@ -12,3 +12,6 @@ Artisan::command('inspire', function () {
 Schedule::command('attendances:clean')
     ->dailyAt('20:00')
     ->timezone('America/Tijuana');
+
+// Borra los tokens personales vencidos de la API (ApiToken::prunable()).
+Schedule::command('model:prune')->daily();
