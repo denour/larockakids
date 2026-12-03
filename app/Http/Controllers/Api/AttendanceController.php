@@ -27,10 +27,10 @@ use Illuminate\Validation\ValidationException;
 class AttendanceController extends Controller
 {
     /**
-     * Hora local de la app ('Y-m-d H:i[:s]') o ISO 8601 con zona ('Z' o '±HH:MM',
-     * con o sin fracción de segundo). Nada relativo ('tomorrow', '10:50').
+     * check_in y check_out: hora local de la app ('Y-m-d H:i[:s]') o ISO 8601 con zona
+     * ('Z' o '±HH:MM', con o sin fracción de segundo). Nada relativo ('tomorrow', '10:50').
      */
-    private const CHECK_OUT_FORMAT = '/^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?|T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2}))$/';
+    private const DATE_TIME_FORMAT = '/^\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?|T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}:\d{2}))$/';
 
     /**
      * La columna observations es TEXT: 65535 bytes, no caracteres.
@@ -43,9 +43,10 @@ class AttendanceController extends Controller
     ) {}
 
     /**
-     * La entrada es siempre "ahora"; el cliente solo elige niño, responsable y observaciones.
-     * Revisar y crear va bajo un candado por niño + reunión + día: de dos entradas
-     * simultáneas del mismo niño solo una crea la fila y avisa.
+     * La entrada es "ahora", o `check_in` si la app la capturó antes (sin conexión):
+     * tiene que ser de hoy y no futura. Revisar y crear va bajo un candado por niño +
+     * reunión + día de la entrada: de dos entradas simultáneas del mismo niño solo una
+     * crea la fila y avisa. Una entrada de hace más de LATE_EVENT_MINUTES no avisa.
      */
     public function store(Request $request): JsonResponse
     {
@@ -53,19 +54,23 @@ class AttendanceController extends Controller
             'kid_id' => ['required', 'integer', Rule::exists('kids', 'id')->whereNull('deleted_at')],
             'contact_id' => ['bail', 'required', 'integer', Rule::exists('contacts', 'id'), $this->linkedToKid($request)],
             'observations' => ['nullable', 'string', $this->fitsInText()],
+            'check_in' => ['sometimes', 'nullable', 'bail', 'string', 'regex:'.self::DATE_TIME_FORMAT, 'date'],
         ]);
 
         $kid = Kid::findOrFail($validated['kid_id']);
         $now = now();
-        $service = ServiceTime::fromHour($now->hour);
-        $lock = Cache::lock("attendance:check-in:{$kid->id}:{$service->value}:{$now->toDateString()}", 10);
+        $checkIn = isset($validated['check_in']) ? $this->parseAppTime($validated['check_in']) : $now;
+        $this->ensureValidCheckIn($checkIn, $now);
+
+        $service = ServiceTime::fromHour($checkIn->hour);
+        $lock = Cache::lock("attendance:check-in:{$kid->id}:{$service->value}:{$checkIn->toDateString()}", 10);
 
         try {
             $attendance = $lock->block(3, fn (): Attendance => $this->scannerService->getServiceAttendanceToday($kid, $service)
                 ?? Attendance::create([
                     'kid_id' => $kid->id,
                     'contact_id' => $validated['contact_id'],
-                    'check_in' => $now,
+                    'check_in' => $checkIn,
                     'status' => AttendanceStatus::EN_CLASE,
                     'service' => $service,
                     'observations' => $validated['observations'] ?? null,
@@ -81,14 +86,18 @@ class AttendanceController extends Controller
             ], 409);
         }
 
-        $this->notificationService->notifyCheckIn($attendance);
+        $notified = ! $this->notificationService->isLate($checkIn);
 
-        return response()->json($this->present($attendance), 201);
+        if ($notified) {
+            $this->notificationService->notifyCheckIn($attendance);
+        }
+
+        return response()->json([...$this->present($attendance), 'notified' => $notified], 201);
     }
 
     /**
-     * `check_out` registra la salida (retirado) y la avisa; sin él solo se cambian
-     * estado u observaciones, sin avisar. Una salida con zona se convierte a la hora
+     * `check_out` registra la salida (retirado) y la avisa, salvo que sea de hace más
+     * de LATE_EVENT_MINUTES; sin él solo se cambian estado u observaciones, sin avisar. Una salida con zona se convierte a la hora
      * de la app y tiene que caer entre la entrada y ahora. Ninguna asistencia queda
      * retirado sin salida ni se reabre una cerrada.
      */
@@ -97,14 +106,13 @@ class AttendanceController extends Controller
         $attendance = Attendance::findOrFail($id);
 
         $validated = $request->validate([
-            'check_out' => ['sometimes', 'bail', 'string', 'regex:'.self::CHECK_OUT_FORMAT, 'date'],
+            'check_out' => ['sometimes', 'bail', 'string', 'regex:'.self::DATE_TIME_FORMAT, 'date'],
             'status' => ['sometimes', Rule::enum(AttendanceStatus::class)],
             'observations' => ['sometimes', 'nullable', 'string', $this->fitsInText()],
         ]);
 
-        $timezone = config('app.timezone');
         $checkOut = array_key_exists('check_out', $validated)
-            ? Carbon::parse($validated['check_out'], $timezone)->setTimezone($timezone)
+            ? $this->parseAppTime($validated['check_out'])
             : null;
 
         if ($checkOut && $attendance->check_out) {
@@ -118,13 +126,46 @@ class AttendanceController extends Controller
 
         $attendance->fill(Arr::only($validated, ['status', 'observations']));
 
+        $notified = false;
+
         if ($checkOut) {
-            $this->notificationService->registerExit($attendance, $checkOut);
+            $this->notificationService->recordExit($attendance, $checkOut);
+            $notified = ! $this->notificationService->isLate($checkOut);
+
+            if ($notified) {
+                $this->notificationService->notifyExit($attendance);
+            }
         } else {
             $attendance->save();
         }
 
-        return response()->json($this->present($attendance));
+        return response()->json([...$this->present($attendance), 'notified' => $notified]);
+    }
+
+    /**
+     * Un valor con zona se convierte a la hora de la app; sin zona ya es hora de la app.
+     */
+    private function parseAppTime(string $value): Carbon
+    {
+        $timezone = config('app.timezone');
+
+        return Carbon::parse($value, $timezone)->setTimezone($timezone);
+    }
+
+    /**
+     * La entrada capturada por la app: no futura y del mismo día que ahora (hora de la app).
+     *
+     * @throws ValidationException
+     */
+    private function ensureValidCheckIn(Carbon $checkIn, Carbon $now): void
+    {
+        if ($checkIn->gt($now)) {
+            throw ValidationException::withMessages(['check_in' => 'La entrada no puede ser posterior a ahora.']);
+        }
+
+        if ($checkIn->toDateString() !== $now->toDateString()) {
+            throw ValidationException::withMessages(['check_in' => 'La entrada tiene que ser de hoy.']);
+        }
     }
 
     /**

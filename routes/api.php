@@ -1,5 +1,6 @@
 <?php
 
+use App\Http\Controllers\Api\AllergyController;
 use App\Http\Controllers\Api\AttendanceController;
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\ContactController;
@@ -15,6 +16,7 @@ Route::prefix('v1')->group(function () {
     Route::post('/kids', [KidController::class, 'store'])->middleware('api.auth:kids:write');
     Route::patch('/kids/{id}', [KidController::class, 'update'])->whereNumber('id')->middleware('api.auth:kids:write');
     Route::put('/kids/{kid}/contacts/{contact}', [KidController::class, 'linkContact'])->whereNumber(['kid', 'contact'])->middleware('api.auth:kids:write');
+    Route::get('/allergies', [AllergyController::class, 'index'])->middleware('api.auth:kids:read');
     Route::get('/contacts', [ContactController::class, 'index'])->middleware('api.auth:kids:read');
     Route::get('/contacts/{id}', [ContactController::class, 'show'])->whereNumber('id')->middleware('api.auth:kids:read');
     Route::post('/contacts', [ContactController::class, 'store'])->middleware('api.auth:kids:write');

@@ -13,6 +13,12 @@ use Carbon\CarbonInterface;
  */
 class AttendanceNotificationService
 {
+    /**
+     * Una entrada o salida de hace más de estos minutos (capturada después, p. ej. por
+     * la app de escritorio al reconectarse) se registra pero ya no se avisa.
+     */
+    public const LATE_EVENT_MINUTES = 10;
+
     public function __construct(
         protected TutorMessageService $tutorMessageService,
         protected BirthdayGreetingService $birthdayGreetingService,
@@ -46,13 +52,38 @@ class AttendanceNotificationService
      */
     public function registerExit(Attendance $attendance, ?CarbonInterface $checkOut = null): void
     {
+        $this->recordExit($attendance, $checkOut);
+        $this->notifyExit($attendance);
+    }
+
+    /**
+     * Guarda la salida (retirado) sin avisar, junto con cualquier otro cambio
+     * pendiente del registro.
+     */
+    public function recordExit(Attendance $attendance, ?CarbonInterface $checkOut = null): void
+    {
         $attendance->update([
             'check_out' => $checkOut ?? now(),
             'status' => AttendanceStatus::RETIRADO,
         ]);
+    }
 
+    /**
+     * Manda el mensaje de salida al contacto de la asistencia.
+     */
+    public function notifyExit(Attendance $attendance): void
+    {
         if ($attendance->contact && $attendance->kid) {
             $this->tutorMessageService->sendExitMessage($attendance->contact, $attendance->kid);
         }
+    }
+
+    /**
+     * Si un evento a esta hora ya es tardío para avisar: más de LATE_EVENT_MINUTES
+     * antes de ahora. Justo en el límite todavía se avisa.
+     */
+    public function isLate(CarbonInterface $at): bool
+    {
+        return $at->lt(now()->subMinutes(self::LATE_EVENT_MINUTES));
     }
 }

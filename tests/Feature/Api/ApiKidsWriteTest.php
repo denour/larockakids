@@ -490,7 +490,7 @@ test('GET /allergies pide kids:read y token', function () {
         ->assertForbidden()
         ->assertExactJson(['error' => 'Token lacks required ability: kids:read']);
 
-    $this->getJson('/api/v1/allergies')->assertUnauthorized();
+    $this->flushHeaders()->getJson('/api/v1/allergies')->assertUnauthorized();
 });
 
 test('los ids de GET /allergies sirven para POST /kids', function () {
