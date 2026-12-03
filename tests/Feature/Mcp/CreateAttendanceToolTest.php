@@ -238,13 +238,9 @@ describe('handle validation', function () {
     });
 
     it('rejects a gender outside the declared enum', function () {
-        // KNOWN DEFECT #6: the app runs on locale 'es' (config/app.php) but ships
-        // no lang/es/validation.php, so every rule without a custom message in
-        // this tool leaks the raw translation key to the MCP client. Pinned as
-        // the current contract; fixing it means adding the Spanish lang file.
         CreateAttendanceTestServer::tool(createAttendance::class, attendancePayload([
             'kid' => ['gender' => 'alien'],
-        ]))->assertHasErrors(['validation.in']);
+        ]))->assertHasErrors(['El valor seleccionado de género del niño no es válido.']);
 
         expect(Kid::count())->toBe(0);
     });
@@ -260,15 +256,15 @@ describe('handle validation', function () {
     it('rejects over-long free text fields', function () {
         CreateAttendanceTestServer::tool(createAttendance::class, attendancePayload([
             'observations' => str_repeat('a', 501),
-        ]))->assertHasErrors(['validation.max.string']);
+        ]))->assertHasErrors(['El campo observaciones no debe tener más de 500 caracteres.']);
 
         CreateAttendanceTestServer::tool(createAttendance::class, attendancePayload([
             'contact' => ['phone' => str_repeat('9', 21)],
-        ]))->assertHasErrors(['validation.max.string']);
+        ]))->assertHasErrors(['El campo número de teléfono del tutor no debe tener más de 20 caracteres.']);
 
         CreateAttendanceTestServer::tool(createAttendance::class, attendancePayload([
             'contact' => ['international_code' => '+52521'],
-        ]))->assertHasErrors(['validation.max.string']);
+        ]))->assertHasErrors(['El campo código internacional del tutor no debe tener más de 5 caracteres.']);
 
         expect(Attendance::count())->toBe(0);
     });
@@ -276,7 +272,7 @@ describe('handle validation', function () {
     it('rejects a birth date that is not a date', function () {
         CreateAttendanceTestServer::tool(createAttendance::class, attendancePayload([
             'kid' => ['birth_date' => 'ayer'],
-        ]))->assertHasErrors(['validation.date']);
+        ]))->assertHasErrors(['El campo fecha de nacimiento del niño no es una fecha válida.']);
 
         expect(Kid::count())->toBe(0);
     });
@@ -600,13 +596,9 @@ describe('known defects', function () {
         // member; after the fix the column's two values (male|female) are the
         // only legal ones, so an explicit 'not_specified' must be rejected just
         // like the 'alien' case above — and must not reach a NOT NULL/enum insert.
-        //
-        // The app runs on locale 'es' with no lang/es/validation.php (KNOWN
-        // DEFECT #6), so the `in` rule leaks the raw translation key; assert it,
-        // consistently with 'rejects a gender outside the declared enum'.
         CreateAttendanceTestServer::tool(createAttendance::class, attendancePayload([
             'kid' => ['gender' => 'not_specified'],
-        ]))->assertHasErrors(['validation.in']);
+        ]))->assertHasErrors(['El valor seleccionado de género del niño no es válido.']);
 
         expect(Kid::count())->toBe(0)
             ->and(Contact::count())->toBe(0)
