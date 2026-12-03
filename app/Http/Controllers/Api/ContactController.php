@@ -17,17 +17,25 @@ class ContactController extends Controller
 {
     /**
      * `q` busca en nombre, apellidos o teléfono, como "Asignar existente" del panel.
+     * '%' y '_' son texto; en el teléfono solo cuentan los dígitos de `q`, con o sin lada.
      */
     public function index(Request $request): JsonResponse
     {
         $contacts = Contact::query()
             ->when($request->filled('q'), function (Builder $query) use ($request): void {
-                $term = '%'.$request->string('q')->trim().'%';
+                $q = (string) $request->string('q')->trim();
+                $term = '%'.str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $q).'%';
+                $digits = preg_replace('/\D/', '', $q);
+                $fullPhone = in_array($query->getConnection()->getDriverName(), ['mysql', 'mariadb'], true)
+                    ? 'concat(international_code, phone)'
+                    : '(international_code || phone)';
 
                 $query->where(fn (Builder $query) => $query
-                    ->where('first_name', 'like', $term)
-                    ->orWhere('last_name', 'like', $term)
-                    ->orWhere('phone', 'like', $term));
+                    ->whereRaw("first_name like ? escape '!'", [$term])
+                    ->orWhereRaw("last_name like ? escape '!'", [$term])
+                    ->when($digits !== '', fn (Builder $query) => $query
+                        ->orWhere('phone', 'like', '%'.$digits.'%')
+                        ->orWhereRaw($fullPhone.' like ?', ['%'.$digits.'%'])));
             })
             ->orderBy('first_name')
             ->orderBy('last_name')

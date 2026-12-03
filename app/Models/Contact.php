@@ -42,6 +42,11 @@ class Contact extends Model
     protected static function booted(): void
     {
         static::saving(function (Contact $contact) {
+            // Only a new or changed phone is cleaned: changing the code alone must not trim the stored phone.
+            if ($contact->exists && ! $contact->isDirty('phone')) {
+                return;
+            }
+
             // Clean phone: remove +, spaces, dashes
             $phone = preg_replace('/[\+\s\-]/', '', $contact->phone);
 

@@ -256,11 +256,12 @@ class AttendanceScannerService
 
     /**
      * Why a kid cannot enter the same service twice in a day: still inside, or
-     * already attended (and left).
+     * already attended (and left). Without the attendance (another check-in is
+     * still being registered) the kid counts as inside.
      */
-    public function alreadyRegisteredMessage(Kid $kid, Attendance $serviceAttendance): string
+    public function alreadyRegisteredMessage(Kid $kid, ?Attendance $serviceAttendance): string
     {
-        return $serviceAttendance->check_out === null
+        return $serviceAttendance?->check_out === null
             ? 'Ya existe registro para '.$kid->full_name.'.'
             : $kid->full_name.' ya asistió a '.$serviceAttendance->service->getLabel().'.';
     }
