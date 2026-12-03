@@ -6,8 +6,10 @@ use App\Http\Controllers\Controller;
 use App\Models\Contact;
 use App\Models\Kid;
 use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Contactos por la API v1 (docs/API-V1.md). Validan con Contact::rules() y el
@@ -59,9 +61,34 @@ class ContactController extends Controller
         ]);
     }
 
+    /**
+     * Con `client_id` (UUID de la app de escritorio) es idempotente: si ya hay un
+     * contacto con ese client_id se devuelve tal cual (200), sin validar ni cambiar
+     * nada. Dos POST simultáneos chocan en el índice único y el que pierde devuelve
+     * el del otro.
+     */
     public function store(Request $request): JsonResponse
     {
-        $contact = Contact::create($request->validate(Contact::rules()));
+        $clientId = $request->validate(['client_id' => ['nullable', 'string', 'uuid']])['client_id'] ?? null;
+
+        if ($clientId && ($existing = Contact::firstWhere('client_id', $clientId))) {
+            return response()->json($this->present($existing));
+        }
+
+        $contact = new Contact($request->validate(Contact::rules()));
+        $contact->client_id = $clientId;
+
+        try {
+            DB::transaction(fn () => $contact->save());
+        } catch (UniqueConstraintViolationException $exception) {
+            $existing = $clientId ? Contact::firstWhere('client_id', $clientId) : null;
+
+            if (! $existing) {
+                throw $exception;
+            }
+
+            return response()->json($this->present($existing));
+        }
 
         return response()->json($this->present($contact), 201);
     }

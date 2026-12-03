@@ -26,13 +26,17 @@ class QueryController extends Controller
             $query->where('kid_id', $request->kid_id);
         }
 
-        $attendance = $query->orderBy('check_in', 'desc')->get()->map(fn($a) => [
+        $attendance = $query->orderBy('check_in', 'desc')->get()->map(fn ($a) => [
             'id' => $a->id,
+            'kid_id' => $a->kid_id,
             'kid' => $a->kid->full_name ?? 'N/A',
+            'contact_id' => $a->contact_id,
+            'contact' => $a->contact->full_name ?? 'N/A',
             'check_in' => $a->check_in?->format('Y-m-d H:i'),
             'check_out' => $a->check_out?->format('Y-m-d H:i'),
             'status' => $a->status?->value ?? $a->status,
-            'contact' => $a->contact->full_name ?? 'N/A',
+            'service' => $a->service?->value,
+            'observations' => $a->observations,
         ]);
 
         return response()->json(['attendance' => $attendance, 'total' => $attendance->count()]);
@@ -90,7 +94,7 @@ class QueryController extends Controller
         $csv = "ID,Nombre,Edad,Género,Fecha Nacimiento,Alergias,Contactos\n";
         foreach ($kids as $kid) {
             $allergies = $kid->allergies->pluck('name')->join('; ');
-            $contacts = $kid->contacts->map(fn($c) => "{$c->full_name} ({$c->full_phone})")->join('; ');
+            $contacts = $kid->contacts->map(fn ($c) => "{$c->full_name} ({$c->full_phone})")->join('; ');
             $csv .= "{$kid->id},{$kid->full_name},{$kid->age},{$kid->gender},{$kid->birth_date->format('Y-m-d')},\"{$allergies}\",\"{$contacts}\"\n";
         }
 

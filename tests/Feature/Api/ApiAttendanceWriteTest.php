@@ -162,14 +162,14 @@ test('POST /attendance toma la reunión de la hora de entrada', function (string
     'tarde' => ['2026-12-06 18:30:00', 'second'],
 ]);
 
-test('POST /attendance ignora entrada, reunión, estado, salida e IP que mande el cliente', function () {
+test('POST /attendance ignora reunión, estado, salida e IP que mande el cliente', function () {
     ['kid' => $kid, 'contact' => $contact] = kidWithParent();
 
+    // check_in ya no se ignora: se valida y se usa (ver "check_in opcional" más abajo).
     $this->withToken(attendanceToken())
         ->postJson('/api/v1/attendance', [
             'kid_id' => $kid->id,
             'contact_id' => $contact->id,
-            'check_in' => '2020-01-01 09:00:00',
             'check_out' => '2020-01-01 10:00:00',
             'service' => 'second',
             'status' => 'retirado',
@@ -402,7 +402,7 @@ test('una asistencia creada por la API se puede cerrar desde el kiosco', functio
 // =============================================================
 
 test('PATCH /attendance/{id} con check_out registra la salida como retirado', function () {
-    $this->travelTo('2026-12-06 12:45:00'); // la salida no puede ser futura
+    $this->travelTo('2026-12-06 12:35:00'); // no futura y a tiempo (<= 10 min) para avisar
     ['kid' => $kid, 'contact' => $contact] = kidWithParent();
     $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00', ['observations' => 'Trae suéter']);
 
@@ -425,7 +425,7 @@ test('PATCH /attendance/{id} con check_out registra la salida como retirado', fu
 });
 
 test('PATCH /attendance/{id} avisa la salida al contacto de la asistencia, como "Registrar Salida"', function () {
-    $this->travelTo('2026-12-06 12:45:00'); // la salida no puede ser futura
+    $this->travelTo('2026-12-06 12:35:00'); // no futura y a tiempo (<= 10 min) para avisar
     ['kid' => $kid] = kidWithParent();
     $grandma = Contact::factory()->create(['first_name' => 'Elsa', 'last_name' => 'Ruiz', 'phone' => '6649990000', 'international_code' => '52']);
     $kid->contacts()->attach($grandma->id, ['relationship_type' => 'family']);
@@ -649,7 +649,7 @@ test('la app corre en hora de Tijuana', function () {
 });
 
 test('PATCH /attendance/{id} guarda un check_out en UTC convertido a la hora local', function () {
-    $this->travelTo('2026-12-06 12:45:00');
+    $this->travelTo('2026-12-06 12:35:00'); // salida a tiempo: <= 10 min antes de ahora
     ['kid' => $kid, 'contact' => $contact] = kidWithParent();
     $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00');
 
@@ -771,24 +771,26 @@ test('PATCH /attendance/{id} rechaza con 422 un check_out fuera de [entrada, aho
     'solo la hora' => ['10:50'],
 ]);
 
-test('PATCH /attendance/{id} acepta check_out en los bordes: igual a la entrada o igual a ahora', function (string $checkOut, string $stored) {
+test('PATCH /attendance/{id} acepta check_out en los bordes: igual a la entrada o igual a ahora', function (string $checkOut, string $stored, bool $notified) {
     ['kid' => $kid, 'contact' => $contact] = kidWithParent();
     $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00');
 
     $this->withToken(attendanceToken())
         ->patchJson("/api/v1/attendance/{$attendance->id}", ['check_out' => $checkOut])
         ->assertOk()
-        ->assertJsonPath('status', 'retirado');
+        ->assertJsonPath('status', 'retirado')
+        ->assertJsonPath('notified', $notified);
 
     expect(storedCheckOut($attendance))->toBe($stored);
-    expect(whatsAppsSent())->toBe([['526641234567', 'Salida de Ana Pérez.']]);
+    // Una salida de hace más de 10 minutos se registra sin avisar.
+    expect(whatsAppsSent())->toBe($notified ? [['526641234567', 'Salida de Ana Pérez.']] : []);
 })->with([
-    'igual a la entrada' => ['2026-12-06 10:40:00', '2026-12-06 10:40:00'],
-    'igual a la entrada, sin segundos' => ['2026-12-06 10:40', '2026-12-06 10:40:00'],
-    'un segundo después de la entrada' => ['2026-12-06 10:40:01', '2026-12-06 10:40:01'],
-    'un segundo antes de ahora' => ['2026-12-06 10:59:59', '2026-12-06 10:59:59'],
-    'justo ahora' => ['2026-12-06 11:00:00', '2026-12-06 11:00:00'],
-    'justo ahora, en UTC' => ['2026-12-06T19:00:00Z', '2026-12-06 11:00:00'],
+    'igual a la entrada' => ['2026-12-06 10:40:00', '2026-12-06 10:40:00', false],
+    'igual a la entrada, sin segundos' => ['2026-12-06 10:40', '2026-12-06 10:40:00', false],
+    'un segundo después de la entrada' => ['2026-12-06 10:40:01', '2026-12-06 10:40:01', false],
+    'un segundo antes de ahora' => ['2026-12-06 10:59:59', '2026-12-06 10:59:59', true],
+    'justo ahora' => ['2026-12-06 11:00:00', '2026-12-06 11:00:00', true],
+    'justo ahora, en UTC' => ['2026-12-06T19:00:00Z', '2026-12-06 11:00:00', true],
 ]);
 
 // -------------------------------------------------------------
@@ -1038,4 +1040,263 @@ test('PATCH /attendance/{id} acepta observaciones de exactamente 65535 bytes con
         ->assertOk();
 
     expect($attendance->refresh()->observations)->toBe($observations);
+});
+
+// =============================================================
+// App de escritorio (offline): entrada con hora real, avisos tardíos y GET con ids
+// =============================================================
+// Contrato (rama api/app-escritorio):
+// - POST /attendance acepta `check_in` opcional con los mismos formatos que `check_out`
+//   del PATCH (hora local 'Y-m-d H:i[:s]' o ISO 8601 con zona; relativo → 422).
+//   Tiene que ser <= ahora y del mismo día que ahora (hora de la app); si no → 422 en
+//   check_in. Con él, la reunión sale de su hora y el candado y el 409 usan esa reunión.
+// - Evento tardío: si la entrada efectiva (POST) o la salida (PATCH) es de hace MÁS de
+//   10 minutos, se registra pero no se manda WhatsApp. Justo 10 minutos sí avisa.
+// - `notified` (bool) en el 201 del POST y en el 200 del PATCH: true solo si esta
+//   petición mandó (o intentó mandar) avisos.
+// - GET /attendance agrega kid_id, contact_id, service y observations a cada fila.
+
+test('POST /attendance sin check_in avisa y responde notified=true', function () {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    createdLastWeek($kid);
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id])
+        ->assertCreated()
+        ->assertJsonPath('check_in', '2026-12-06 11:00')
+        ->assertJsonPath('notified', true);
+
+    expect(whatsAppsSent())->toBe([['526641234567', 'Entrada de Ana Pérez.']]);
+});
+
+test('POST /attendance usa check_in en hora local o ISO 8601 con zona y lo guarda en hora local', function (string $checkIn) {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    createdLastWeek($kid);
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => $checkIn])
+        ->assertCreated()
+        ->assertJsonPath('check_in', '2026-12-06 10:55')
+        ->assertJsonPath('service', 'first')
+        ->assertJsonPath('notified', true);
+
+    expect(DB::table('attendances')->value('check_in'))->toBe('2026-12-06 10:55:00');
+    expect(whatsAppsSent())->toBe([['526641234567', 'Entrada de Ana Pérez.']]);
+})->with([
+    'local con segundos' => ['2026-12-06 10:55:00'],
+    'local sin segundos' => ['2026-12-06 10:55'],
+    'UTC con Z' => ['2026-12-06T18:55:00Z'],
+    'UTC con milisegundos (toISOString de JS)' => ['2026-12-06T18:55:00.000Z'],
+    'offset de Tijuana' => ['2026-12-06T10:55:00-08:00'],
+]);
+
+test('POST /attendance toma la reunión de la hora de check_in, no de ahora', function () {
+    $this->travelTo('2026-12-06 13:20:00');
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => '2026-12-06 12:50:00'])
+        ->assertCreated()
+        ->assertJsonPath('check_in', '2026-12-06 12:50')
+        ->assertJsonPath('service', 'first');
+
+    expect(Attendance::sole()->service)->toBe(ServiceTime::First);
+});
+
+test('POST /attendance con check_in de hace más de 10 minutos registra sin avisar', function (string $checkIn, bool $notified) {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent(['birth_date' => '2023-12-03']); // cumpleaños en la ventana
+    createdLastWeek($kid);
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => $checkIn])
+        ->assertCreated()
+        ->assertJsonPath('notified', $notified);
+
+    expect(Attendance::count())->toBe(1);
+    if ($notified) {
+        expect(whatsAppsSent())->toHaveCount(2)
+            ->and(whatsAppsSent()[0])->toBe(['526641234567', 'Entrada de Ana Pérez.']);
+    } else {
+        Event::assertNotDispatched(WhatsAppNotification::class);
+        expect($kid->fresh()->birthday_greeted_on)->toBeNull();
+    }
+})->with([
+    'justo 10 minutos antes' => ['2026-12-06 10:50:00', true],
+    '10 minutos y 1 segundo antes' => ['2026-12-06 10:49:59', false],
+    'hace una hora' => ['2026-12-06 10:00', false],
+    'en la madrugada' => ['2026-12-06 00:00:00', false],
+]);
+
+test('POST /attendance tardío de una familia nueva tampoco manda la bienvenida', function () {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => '2026-12-06 10:30'])
+        ->assertCreated()
+        ->assertJsonPath('notified', false);
+
+    Event::assertNotDispatched(WhatsAppNotification::class);
+});
+
+test('POST /attendance rechaza un check_in futuro, de otro día o relativo con 422 y no crea nada', function (string $checkIn, ?string $message) {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+
+    $response = $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => $checkIn])
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors(['check_in']);
+
+    if ($message) {
+        $response->assertJsonValidationErrors(['check_in' => $message]);
+    }
+
+    expect(Attendance::withTrashed()->count())->toBe(0);
+    Event::assertNotDispatched(WhatsAppNotification::class);
+})->with([
+    'un segundo después de ahora' => ['2026-12-06 11:00:01', 'La entrada no puede ser posterior a ahora.'],
+    'un segundo después de ahora, en UTC' => ['2026-12-06T19:00:01Z', 'La entrada no puede ser posterior a ahora.'],
+    'mañana' => ['2026-12-07 09:00:00', 'La entrada no puede ser posterior a ahora.'],
+    'ayer' => ['2026-12-05 11:00:00', 'La entrada tiene que ser de hoy.'],
+    'ayer una vez convertida (07:59 UTC = 23:59 local del día 5)' => ['2026-12-06T07:59:00Z', 'La entrada tiene que ser de hoy.'],
+    'relativo now' => ['now', null],
+    'relativo tomorrow' => ['tomorrow', null],
+    'relativo -1 hour' => ['-1 hour', null],
+    'solo la hora' => ['10:50', null],
+    'no es fecha' => ['2026-13-45 10:00', null],
+]);
+
+test('POST /attendance acepta check_in a medianoche de hoy y justo ahora', function (string $checkIn) {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => $checkIn])
+        ->assertCreated();
+})->with([
+    'medianoche de hoy' => ['2026-12-06 00:00:00'],
+    'justo ahora' => ['2026-12-06 11:00:00'],
+    'justo ahora, en UTC' => ['2026-12-06T19:00:00Z'],
+]);
+
+test('POST /attendance con check_in responde 409 si ya hay asistencia en la reunión de ese check_in', function () {
+    $this->travelTo('2026-12-06 13:20:00');
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    $first = apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00');
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => '2026-12-06 12:50:00'])
+        ->assertStatus(409)
+        ->assertExactJson(['message' => 'Ya existe registro para Ana Pérez.', 'attendance_id' => $first->id]);
+
+    expect(Attendance::count())->toBe(1);
+    Event::assertNotDispatched(WhatsAppNotification::class);
+});
+
+test('POST /attendance con check_in en otra reunión del día sí entra', function () {
+    $this->travelTo('2026-12-06 13:20:00');
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00', ['check_out' => '2026-12-06 12:00:00', 'status' => AttendanceStatus::RETIRADO]);
+
+    $this->withToken(attendanceToken())
+        ->postJson('/api/v1/attendance', ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => '2026-12-06 13:05:00'])
+        ->assertCreated()
+        ->assertJsonPath('service', 'second');
+
+    expect(Attendance::count())->toBe(2);
+});
+
+test('reintentar el mismo POST /attendance con check_in da 409 con el id de la primera', function () {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    createdLastWeek($kid);
+    $token = attendanceToken();
+    $payload = ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => '2026-12-06 10:58'];
+
+    $id = $this->withToken($token)->postJson('/api/v1/attendance', $payload)->assertCreated()->json('id');
+
+    $this->travelTo('2026-12-06 11:30:00');
+    $this->withToken($token)->postJson('/api/v1/attendance', $payload)
+        ->assertStatus(409)
+        ->assertExactJson(['message' => 'Ya existe registro para Ana Pérez.', 'attendance_id' => $id]);
+
+    expect(Attendance::count())->toBe(1);
+    expect(whatsAppsSent())->toBe([['526641234567', 'Entrada de Ana Pérez.']]);
+});
+
+test('dos POST /attendance simultáneos con el mismo check_in crean una sola asistencia', function () {
+    Sleep::fake(syncWithCarbon: true);
+    $this->travelTo('2026-12-06 13:20:00');
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    $token = attendanceToken();
+    $payload = ['kid_id' => $kid->id, 'contact_id' => $contact->id, 'check_in' => '2026-12-06 12:50:00'];
+
+    $concurrent = runWhenAttendanceIsAboutToBeInserted(fn () => $this->withToken($token)->postJson('/api/v1/attendance', $payload));
+    $first = $this->withToken($token)->postJson('/api/v1/attendance', $payload);
+
+    expect($concurrent['response'])->not->toBeNull();
+    expect([$first->status(), $concurrent['response']->status()])->toEqualCanonicalizing([201, 409]);
+    expect(Attendance::count())->toBe(1)
+        ->and(Attendance::sole()->service)->toBe(ServiceTime::First);
+});
+
+test('PATCH /attendance/{id} con check_out de hace más de 10 minutos registra la salida sin avisar', function (string $checkOut, bool $notified) {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 10:00:00');
+
+    $this->withToken(attendanceToken())
+        ->patchJson("/api/v1/attendance/{$attendance->id}", ['check_out' => $checkOut])
+        ->assertOk()
+        ->assertJsonPath('status', 'retirado')
+        ->assertJsonPath('notified', $notified);
+
+    expect($attendance->refresh()->status)->toBe(AttendanceStatus::RETIRADO)
+        ->and($attendance->check_out)->not->toBeNull();
+    expect(whatsAppsSent())->toBe($notified ? [['526641234567', 'Salida de Ana Pérez.']] : []);
+})->with([
+    'justo 10 minutos antes' => ['2026-12-06 10:50:00', true],
+    'justo 10 minutos antes, en UTC' => ['2026-12-06T18:50:00Z', true],
+    '10 minutos y 1 segundo antes' => ['2026-12-06 10:49:59', false],
+    'hace media hora' => ['2026-12-06 10:30', false],
+]);
+
+test('PATCH /attendance/{id} sin check_out responde notified=false', function () {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00');
+
+    $this->withToken(attendanceToken())
+        ->patchJson("/api/v1/attendance/{$attendance->id}", ['observations' => 'Nada'])
+        ->assertOk()
+        ->assertJsonPath('notified', false);
+});
+
+test('"Registrar Salida" del panel sigue guardando y avisando aunque la entrada sea vieja', function () {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 08:00:00');
+
+    app(\App\Services\AttendanceNotificationService::class)->registerExit($attendance);
+
+    expect($attendance->refresh()->check_out->toDateTimeString())->toBe(API_SUNDAY_11AM)
+        ->and($attendance->status)->toBe(AttendanceStatus::RETIRADO);
+    expect(whatsAppsSent())->toBe([['526641234567', 'Salida de Ana Pérez.']]);
+});
+
+test('GET /attendance trae kid_id, contact_id, service y observations en cada fila', function () {
+    ['kid' => $kid, 'contact' => $contact] = kidWithParent();
+    $attendance = apiAttendanceAt($kid, $contact, '2026-12-06 10:40:00', ['observations' => 'Trae suéter']);
+
+    $row = $this->withToken(apiTokenWith(['attendance:read']))
+        ->getJson('/api/v1/attendance')
+        ->assertOk()
+        ->json('attendance.0');
+
+    expect($row)->toBe([
+        'id' => $attendance->id,
+        'kid_id' => $kid->id,
+        'kid' => 'Ana Pérez',
+        'contact_id' => $contact->id,
+        'contact' => 'Rosa Pérez',
+        'check_in' => '2026-12-06 10:40',
+        'check_out' => null,
+        'status' => 'en_clase',
+        'service' => 'first',
+        'observations' => 'Trae suéter',
+    ]);
 });

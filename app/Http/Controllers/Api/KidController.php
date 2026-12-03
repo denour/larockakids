@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Contact;
 use App\Models\Kid;
+use Illuminate\Database\UniqueConstraintViolationException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -45,16 +46,39 @@ class KidController extends Controller
         return response()->json($this->present($kid));
     }
 
+    /**
+     * Con `client_id` (UUID de la app de escritorio) es idempotente: si ya hay un niño
+     * con ese client_id se devuelve tal cual (200), sin validar ni cambiar nada. Dos
+     * POST simultáneos chocan en el índice único y el que pierde devuelve el del otro.
+     */
     public function store(Request $request): JsonResponse
     {
+        $clientId = $request->validate(['client_id' => ['nullable', 'string', 'uuid']])['client_id'] ?? null;
+
+        if ($clientId && ($existing = $this->findByClientId($clientId))) {
+            return $this->alreadyCreated($existing);
+        }
+
         $validated = $request->validate($this->rules(partial: false));
 
-        $kid = DB::transaction(function () use ($validated): Kid {
-            $kid = Kid::create(Arr::except($validated, ['allergies', 'contacts']));
-            $this->syncRelations($kid, $validated);
+        try {
+            $kid = DB::transaction(function () use ($validated, $clientId): Kid {
+                $kid = new Kid(Arr::except($validated, ['allergies', 'contacts']));
+                $kid->client_id = $clientId;
+                $kid->save();
+                $this->syncRelations($kid, $validated);
 
-            return $kid;
-        });
+                return $kid;
+            });
+        } catch (UniqueConstraintViolationException $exception) {
+            $existing = $clientId ? $this->findByClientId($clientId) : null;
+
+            if (! $existing) {
+                throw $exception;
+            }
+
+            return $this->alreadyCreated($existing);
+        }
 
         return response()->json($this->present($kid->load(['contacts', 'allergies'])), 201);
     }
@@ -96,6 +120,27 @@ class KidController extends Controller
             'contact_id' => $contact->id,
             'relationship_type' => $validated['relationship_type'],
         ]);
+    }
+
+    private function findByClientId(string $clientId): ?Kid
+    {
+        return Kid::withTrashed()->where('client_id', $clientId)->first();
+    }
+
+    /**
+     * Respuesta a un POST repetido: el niño que ya se creó con ese client_id, o 409
+     * si se borró (GET /kids/{id} ya no lo devuelve).
+     */
+    private function alreadyCreated(Kid $kid): JsonResponse
+    {
+        if ($kid->trashed()) {
+            return response()->json([
+                'message' => 'Ese client_id es de un niño que fue borrado.',
+                'kid_id' => $kid->id,
+            ], 409);
+        }
+
+        return response()->json($this->present($kid->load(['contacts', 'allergies'])));
     }
 
     /**
@@ -146,13 +191,19 @@ class KidController extends Controller
     {
         return [
             'id' => $kid->id,
+            'first_name' => $kid->first_name,
+            'last_name' => $kid->last_name,
             'full_name' => $kid->full_name,
             'age' => $kid->age,
             'gender' => $kid->gender,
             'birth_date' => $kid->birth_date->format('Y-m-d'),
             'allergies' => $kid->allergies->pluck('name'),
             'contacts' => $kid->contacts->map(fn (Contact $contact): array => [
+                'id' => $contact->id,
+                'first_name' => $contact->first_name,
+                'last_name' => $contact->last_name,
                 'name' => $contact->full_name,
+                'international_code' => $contact->international_code,
                 'phone' => $contact->full_phone,
                 'relationship' => $contact->pivot->relationship_type,
             ]),

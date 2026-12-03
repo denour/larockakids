@@ -48,7 +48,17 @@ test('GET /kids/{id} devuelve el niño con la misma forma que el listado', funct
         ->assertJsonPath('birth_date', '2021-05-10')
         ->assertJsonPath('gender', 'male')
         ->assertJsonPath('allergies', ['Nuez'])
-        ->assertJsonPath('contacts', [['name' => 'Laura Rivera', 'phone' => '+526641112222', 'relationship' => 'guardian']]);
+        ->assertJsonPath('first_name', 'Ian')
+        ->assertJsonPath('last_name', 'Rivera')
+        ->assertJsonPath('contacts', [[
+            'id' => $contact->id,
+            'first_name' => 'Laura',
+            'last_name' => 'Rivera',
+            'name' => 'Laura Rivera',
+            'international_code' => '52',
+            'phone' => '+526641112222',
+            'relationship' => 'guardian',
+        ]]);
 
     $listed = $this->withToken($token)->getJson('/api/v1/kids')->assertOk()->json('kids.0');
     expect($item->json())->toEqual($listed);
@@ -124,8 +134,8 @@ test('POST /kids vincula alergias existentes y contactos con su parentesco', fun
 
     expect($response->json('allergies'))->toEqualCanonicalizing(['Nuez', 'Lactosa']);
     expect($response->json('contacts'))->toEqualCanonicalizing([
-        ['name' => 'Rosa Pérez', 'phone' => '+526640000001', 'relationship' => 'parent'],
-        ['name' => 'Elsa Pérez', 'phone' => '+526640000002', 'relationship' => 'family'],
+        ['id' => $mama->id, 'first_name' => 'Rosa', 'last_name' => 'Pérez', 'name' => 'Rosa Pérez', 'international_code' => '52', 'phone' => '+526640000001', 'relationship' => 'parent'],
+        ['id' => $tia->id, 'first_name' => 'Elsa', 'last_name' => 'Pérez', 'name' => 'Elsa Pérez', 'international_code' => '52', 'phone' => '+526640000002', 'relationship' => 'family'],
     ]);
 });
 
@@ -436,4 +446,191 @@ test('un token personal puede leer y escribir niños', function () {
         ->assertOk()
         ->assertJsonPath('full_name', 'Ana Sofía Pérez')
         ->assertJsonPath('contacts.0.relationship', 'parent');
+});
+
+// =============================================================
+// App de escritorio (offline): catálogo de alergias, nombres separados e idempotencia
+// =============================================================
+// Contrato (rama api/app-escritorio):
+//   GET /api/v1/allergies  kids:read  200 {allergies: [{id, name}], total}, por nombre.
+//   <niño> agrega first_name y last_name; cada contacto agrega id, first_name,
+//   last_name e international_code (name, phone y relationship no cambian).
+//   POST /kids acepta client_id (UUID) opcional: si ya existe un niño con ese client_id
+//   responde 200 con ese niño y no cambia nada; dos POST simultáneos → un 201 y un 200
+//   con la misma fila. PATCH no acepta client_id.
+
+test('GET /allergies lista el catálogo ordenado por nombre', function () {
+    $nuez = Allergy::factory()->create(['name' => 'Nuez']);
+    $lactosa = Allergy::factory()->create(['name' => 'Lactosa']);
+    $gluten = Allergy::factory()->create(['name' => 'Gluten']);
+
+    $this->withToken(apiTokenWith(['kids:read']))
+        ->getJson('/api/v1/allergies')
+        ->assertOk()
+        ->assertExactJson([
+            'allergies' => [
+                ['id' => $gluten->id, 'name' => 'Gluten'],
+                ['id' => $lactosa->id, 'name' => 'Lactosa'],
+                ['id' => $nuez->id, 'name' => 'Nuez'],
+            ],
+            'total' => 3,
+        ]);
+});
+
+test('GET /allergies sin alergias devuelve lista vacía', function () {
+    $this->withToken(apiTokenWith(['kids:read']))
+        ->getJson('/api/v1/allergies')
+        ->assertOk()
+        ->assertExactJson(['allergies' => [], 'total' => 0]);
+});
+
+test('GET /allergies pide kids:read y token', function () {
+    $this->withToken(apiTokenWith(['attendance:read']))
+        ->getJson('/api/v1/allergies')
+        ->assertForbidden()
+        ->assertExactJson(['error' => 'Token lacks required ability: kids:read']);
+
+    $this->flushHeaders()->getJson('/api/v1/allergies')->assertUnauthorized();
+});
+
+test('los ids de GET /allergies sirven para POST /kids', function () {
+    Allergy::factory()->create(['name' => 'Nuez']);
+    $ids = collect($this->withToken(apiTokenWith(['kids:read']))->getJson('/api/v1/allergies')->json('allergies'))->pluck('id')->all();
+
+    $this->withToken(kidsWriteToken())
+        ->postJson('/api/v1/kids', kidPayload(['allergies' => $ids]))
+        ->assertCreated()
+        ->assertJsonPath('allergies', ['Nuez']);
+});
+
+test('<niño> trae first_name, last_name y los ids de sus contactos', function () {
+    $kid = bareKid(['first_name' => 'Ian', 'last_name' => 'Rivera']);
+    $contact = Contact::factory()->create(['first_name' => 'Laura', 'last_name' => 'Rivera', 'phone' => '6641112222', 'international_code' => '1']);
+    $kid->contacts()->attach($contact->id, ['relationship_type' => 'parent']);
+
+    $listed = $this->withToken(apiTokenWith(['kids:read']))->getJson('/api/v1/kids')->assertOk()->json('kids.0');
+
+    expect($listed)->toMatchArray(['id' => $kid->id, 'first_name' => 'Ian', 'last_name' => 'Rivera', 'full_name' => 'Ian Rivera'])
+        ->and($listed['contacts'])->toBe([[
+            'id' => $contact->id,
+            'first_name' => 'Laura',
+            'last_name' => 'Rivera',
+            'name' => 'Laura Rivera',
+            'international_code' => '1',
+            'phone' => '+16641112222',
+            'relationship' => 'parent',
+        ]])
+        ->and($listed)->not->toHaveKey('client_id');
+});
+
+test('POST y PATCH /kids responden con first_name y last_name normalizados', function () {
+    $token = kidsWriteToken();
+
+    $id = $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['first_name' => 'ana  SOFÍA']))
+        ->assertCreated()
+        ->assertJsonPath('first_name', 'Ana Sofía')
+        ->assertJsonPath('last_name', 'Pérez')
+        ->json('id');
+
+    $this->withToken($token)->patchJson("/api/v1/kids/{$id}", ['last_name' => 'lópez'])
+        ->assertOk()
+        ->assertJsonPath('first_name', 'Ana Sofía')
+        ->assertJsonPath('last_name', 'López');
+});
+
+test('POST /kids con client_id crea una vez; repetirlo devuelve 200 con el mismo niño sin cambiar nada', function () {
+    $token = kidsWriteToken();
+    $clientId = '8f14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c';
+    $mama = Contact::factory()->create();
+
+    $created = $this->withToken($token)
+        ->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId, 'contacts' => [['contact_id' => $mama->id, 'relationship_type' => 'parent']]]))
+        ->assertCreated();
+
+    $replayed = $this->withToken($token)
+        ->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId, 'first_name' => 'Otro', 'contacts' => []]))
+        ->assertOk();
+
+    expect($replayed->json())->toEqual($created->json());
+    $kid = Kid::sole();
+    expect($kid->client_id)->toBe($clientId)
+        ->and($kid->first_name)->toBe('Ana')
+        ->and($kid->contacts()->pluck('contacts.id')->all())->toBe([$mama->id]);
+});
+
+test('POST /kids con client_id ya usado responde 200 aunque el cuerpo ya no sea válido', function () {
+    $token = kidsWriteToken();
+    $clientId = '8f14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c';
+    $id = $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId]))->assertCreated()->json('id');
+
+    $this->withToken($token)->postJson('/api/v1/kids', ['client_id' => $clientId])
+        ->assertOk()
+        ->assertJsonPath('id', $id);
+});
+
+test('POST /kids con client_id distintos o sin client_id crea niños distintos', function () {
+    $token = kidsWriteToken();
+
+    $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => '8f14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c']))->assertCreated();
+    $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => '9a14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c']))->assertCreated();
+    $this->withToken($token)->postJson('/api/v1/kids', kidPayload())->assertCreated();
+    $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => null]))->assertCreated();
+
+    expect(Kid::count())->toBe(4)
+        ->and(Kid::whereNull('client_id')->count())->toBe(2);
+});
+
+test('POST /kids rechaza un client_id que no es UUID', function (mixed $clientId) {
+    $this->withToken(kidsWriteToken())
+        ->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId]))
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors(['client_id']);
+
+    expect(Kid::count())->toBe(0);
+})->with([
+    'texto' => ['abc'],
+    'número' => [12345],
+    'UUID sin guiones' => ['8f14e45fceea4e7a9b1c2d3e4f5a6b7c'],
+]);
+
+test('POST /kids con el client_id de un niño borrado responde 409', function () {
+    $token = kidsWriteToken();
+    $clientId = '8f14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c';
+    $id = $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId]))->assertCreated()->json('id');
+    Kid::find($id)->delete();
+
+    $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId]))
+        ->assertStatus(409)
+        ->assertExactJson(['message' => 'Ese client_id es de un niño que fue borrado.', 'kid_id' => $id]);
+
+    expect(Kid::withTrashed()->count())->toBe(1);
+});
+
+test('PATCH /kids/{id} no cambia el client_id', function () {
+    $token = kidsWriteToken();
+    $clientId = '8f14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c';
+    $id = $this->withToken($token)->postJson('/api/v1/kids', kidPayload(['client_id' => $clientId]))->assertCreated()->json('id');
+
+    $this->withToken($token)->patchJson("/api/v1/kids/{$id}", ['client_id' => '9a14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c', 'first_name' => 'Luz'])->assertOk();
+
+    expect(Kid::find($id))->client_id->toBe($clientId)->first_name->toBe('Luz');
+});
+
+test('client_id no es asignable en masa en Kid', function () {
+    expect((new Kid)->isFillable('client_id'))->toBeFalse();
+});
+
+test('dos POST /kids simultáneos con el mismo client_id: uno 201 y otro 200 con la misma fila', function () {
+    $token = kidsWriteToken();
+    $payload = kidPayload(['client_id' => '8f14e45f-ceea-4e7a-9b1c-2d3e4f5a6b7c']);
+
+    $concurrent = runAfterClientIdLookup('kids', fn () => $this->withToken($token)->postJson('/api/v1/kids', $payload));
+    $first = $this->withToken($token)->postJson('/api/v1/kids', $payload);
+    $second = $concurrent['response'];
+
+    expect($second)->not->toBeNull('la segunda petición nunca corrió: POST /kids no buscó por client_id');
+    expect([$first->status(), $second->status()])->toEqualCanonicalizing([201, 200]);
+    expect(Kid::count())->toBe(1)
+        ->and($first->json('id'))->toBe(Kid::sole()->id)
+        ->and($second->json('id'))->toBe(Kid::sole()->id);
 });
