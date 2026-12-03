@@ -309,3 +309,35 @@ test('el límite de two-factor es por IP y se libera al pasar el minuto', functi
     $this->withServerVariables(['REMOTE_ADDR' => '10.20.30.40']);
     apiTwoFactor($this, 'reto-inventado', ['code' => '123456'])->assertUnprocessable();
 });
+
+// =============================================================
+// POST /two-factor — el usuario apagó el 2FA mientras tenía un reto abierto
+// =============================================================
+
+// Así deja Fortify al usuario al desactivar el 2FA (DisableTwoFactorAuthentication).
+// Sin secreto ni códigos no hay nada contra qué validar: el reto murió con el 2FA.
+test('si el 2FA se apagó después del login, el reto expiró y no se emite token', function (string $proofKind) {
+    [$user, $secret, $recoveryCodes] = userWithTwoFactor('authenticator');
+    $challenge = challengeFor($this, $user);
+    $proof = match ($proofKind) {
+        'totp-que-era-valido' => ['code' => currentTotp($secret)],
+        'codigo-cualquiera' => ['code' => wrongTotp($secret)],
+        'recuperacion-que-era-valida' => ['recovery_code' => $recoveryCodes[0]],
+    };
+
+    $user->forceFill([
+        'two_factor_secret' => null,
+        'two_factor_recovery_codes' => null,
+        'two_factor_confirmed_at' => null,
+    ])->save();
+
+    apiTwoFactor($this, $challenge, $proof)
+        ->assertUnprocessable()
+        ->assertExactJson(['message' => API_CHALLENGE_EXPIRED]);
+
+    expect(ApiToken::count())->toBe(0);
+})->with([
+    'el código TOTP que era válido' => ['totp-que-era-valido'],
+    'un código cualquiera' => ['codigo-cualquiera'],
+    'un código de recuperación que era válido' => ['recuperacion-que-era-valida'],
+]);

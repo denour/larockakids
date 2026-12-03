@@ -3,7 +3,6 @@
 use App\Models\ApiToken;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use Illuminate\Support\Facades\DB;
 
 // Contrato: docs/API-V1-AUTH.md §1 (el token ya no viaja en la URL) y §2
 // (tokens personales con dueño; los de app siguen igual).
@@ -114,15 +113,35 @@ test('al borrar al usuario se borran sus tokens y el token deja de servir', func
     $this->withToken($plain)->getJson('/api/v1/kids')->assertUnauthorized();
 });
 
-test('un token personal cuyo usuario ya no existe da 401 aunque la fila siga ahí', function () {
-    $plain = personalTokenFor($this, User::factory()->create());
+test('un token personal cuyo usuario desaparece a media petición da 401', function (string $route) {
+    $user = User::factory()->create();
+    $plain = personalTokenFor($this, $user);
 
-    // La cascada hace esto inalcanzable en operación normal; aquí se fuerza el
-    // huérfano para probar la rama de ApiKeyAuth. defer_foreign_keys aplaza la
-    // revisión de la FK al COMMIT, que nunca llega (RefreshDatabase hace rollback).
-    DB::statement('PRAGMA defer_foreign_keys = ON');
-    ApiToken::findByPlainToken($plain)->forceFill(['user_id' => 999_999])->save();
+    // La cascada hace inalcanzable un token huérfano guardado: con la FK activa
+    // la fila no puede apuntar a un usuario que no existe, y desactivar la FK
+    // depende del motor (en SQLite, PRAGMA foreign_keys no hace nada dentro de
+    // la transacción de RefreshDatabase). La rama de ApiKeyAuth solo se alcanza
+    // en una carrera: el token ya se leyó y el usuario se borra antes de cargarlo.
+    // Se reproduce justo así: al leerse el token, se borra a su dueño (y la FK
+    // borra la fila del token en cascada; el modelo ya leído sigue en memoria).
+    $race = new ArrayObject(['armed' => true, 'fired' => false]);
+    ApiToken::retrieved(function (ApiToken $token) use ($race) {
+        if (! $race['armed'] || ! $token->isPersonal()) {
+            return;
+        }
 
-    $this->withToken($plain)->getJson('/api/v1/auth/me')->assertUnauthorized();
-    $this->withToken($plain)->getJson('/api/v1/kids')->assertUnauthorized();
-});
+        $race['armed'] = false;
+        User::whereKey($token->user_id)->delete();
+        $race['fired'] = true;
+    });
+
+    $this->withToken($plain)->getJson($route)
+        ->assertUnauthorized()
+        ->assertExactJson(['error' => 'Invalid API token']);
+
+    expect($race['fired'])->toBeTrue('la carrera no ocurrió: la prueba no ejercitó la rama del dueño borrado');
+    expect(User::whereKey($user->id)->exists())->toBeFalse();
+})->with([
+    'ruta de la API de usuarios' => ['/api/v1/auth/me'],
+    'ruta existente con permiso' => ['/api/v1/kids'],
+]);
