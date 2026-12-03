@@ -412,3 +412,66 @@ test('un token personal puede leer y escribir contactos', function () {
     $this->withToken($token)->getJson("/api/v1/contacts/{$id}")->assertOk()->assertJsonPath('first_name', 'Rosalba');
     $this->withToken($token)->getJson('/api/v1/contacts?q=rosalba')->assertOk()->assertJsonPath('total', 1);
 });
+
+// =============================================================
+// App de escritorio (offline): idempotencia de POST /contacts con client_id
+// =============================================================
+// Contrato (rama api/app-escritorio): client_id (UUID) opcional. Si ya existe un
+// contacto con ese client_id → 200 con ese contacto, sin cambiar nada. Dos POST
+// simultáneos → un 201 y un 200 con la misma fila. PATCH no acepta client_id.
+
+test('POST /contacts con client_id crea una vez; repetirlo devuelve 200 con el mismo contacto sin cambiar nada', function () {
+    $token = apiTokenWith(['kids:write']);
+    $clientId = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
+
+    $created = $this->withToken($token)->postJson('/api/v1/contacts', contactPayload(['client_id' => $clientId]))->assertCreated();
+    $replayed = $this->withToken($token)->postJson('/api/v1/contacts', contactPayload(['client_id' => $clientId, 'first_name' => 'Otra', 'phone' => '']))->assertOk();
+
+    expect($replayed->json())->toEqual($created->json())
+        ->and($created->json())->not->toHaveKey('client_id');
+    expect(Contact::sole())->client_id->toBe($clientId)->first_name->toBe('Rosa');
+});
+
+test('POST /contacts sin client_id sigue creando contactos repetidos', function () {
+    $token = apiTokenWith(['kids:write']);
+
+    $this->withToken($token)->postJson('/api/v1/contacts', contactPayload())->assertCreated();
+    $this->withToken($token)->postJson('/api/v1/contacts', contactPayload())->assertCreated();
+
+    expect(Contact::count())->toBe(2);
+});
+
+test('POST /contacts rechaza un client_id que no es UUID', function () {
+    $this->withToken(apiTokenWith(['kids:write']))
+        ->postJson('/api/v1/contacts', contactPayload(['client_id' => 'no-es-uuid']))
+        ->assertUnprocessable()
+        ->assertJsonValidationErrors(['client_id']);
+
+    expect(Contact::count())->toBe(0);
+});
+
+test('PATCH /contacts/{id} no cambia el client_id', function () {
+    $token = apiTokenWith(['kids:write']);
+    $clientId = '1b4e28ba-2fa1-41d2-883f-0016d3cca427';
+    $id = $this->withToken($token)->postJson('/api/v1/contacts', contactPayload(['client_id' => $clientId]))->json('id');
+
+    $this->withToken($token)->patchJson("/api/v1/contacts/{$id}", ['client_id' => '2b4e28ba-2fa1-41d2-883f-0016d3cca427', 'first_name' => 'Elsa'])->assertOk();
+
+    expect(Contact::find($id))->client_id->toBe($clientId)->first_name->toBe('Elsa');
+    expect((new Contact)->isFillable('client_id'))->toBeFalse();
+});
+
+test('dos POST /contacts simultáneos con el mismo client_id: uno 201 y otro 200 con la misma fila', function () {
+    $token = apiTokenWith(['kids:write']);
+    $payload = contactPayload(['client_id' => '1b4e28ba-2fa1-41d2-883f-0016d3cca427']);
+
+    $concurrent = runAfterClientIdLookup('contacts', fn () => $this->withToken($token)->postJson('/api/v1/contacts', $payload));
+    $first = $this->withToken($token)->postJson('/api/v1/contacts', $payload);
+    $second = $concurrent['response'];
+
+    expect($second)->not->toBeNull('la segunda petición nunca corrió: POST /contacts no buscó por client_id');
+    expect([$first->status(), $second->status()])->toEqualCanonicalizing([201, 200]);
+    expect(Contact::count())->toBe(1)
+        ->and($first->json('id'))->toBe(Contact::sole()->id)
+        ->and($second->json('id'))->toBe(Contact::sole()->id);
+});

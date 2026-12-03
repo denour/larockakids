@@ -239,3 +239,27 @@ function withIds(string|array $value, array $ids): string|array
 
     return $value;
 }
+
+/**
+ * Corre $concurrent completa justo después de la primera consulta que busca por
+ * client_id en $table: el peor intercalado (las dos peticiones ya buscaron y no
+ * encontraron nada antes de insertar).
+ *
+ * @return ArrayObject{armed: bool, response: \Illuminate\Testing\TestResponse|null}
+ */
+function runAfterClientIdLookup(string $table, callable $concurrent): ArrayObject
+{
+    $probe = new ArrayObject(['armed' => true, 'response' => null]);
+
+    \Illuminate\Support\Facades\DB::listen(function (\Illuminate\Database\Events\QueryExecuted $query) use ($probe, $table, $concurrent): void {
+        if (! $probe['armed'] || ! str_starts_with(strtolower($query->sql), 'select')
+            || ! str_contains($query->sql, '"'.$table.'"') || ! str_contains($query->sql, 'client_id')) {
+            return;
+        }
+
+        $probe['armed'] = false;
+        $probe['response'] = $concurrent();
+    });
+
+    return $probe;
+}
