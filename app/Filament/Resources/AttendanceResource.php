@@ -2,7 +2,6 @@
 
 namespace App\Filament\Resources;
 
-use App\Enums\AttendanceStatus;
 use App\Enums\Country;
 use App\Enums\ServiceTime;
 use App\Enums\TutorMessageType;
@@ -13,6 +12,7 @@ use App\Models\Attendance;
 use App\Models\Contact;
 use App\Models\Kid;
 use App\Models\TutorMessage;
+use App\Services\AttendanceNotificationService;
 use App\Services\TutorMessageService;
 use Carbon\Carbon;
 use Filament\Forms;
@@ -342,13 +342,7 @@ class AttendanceResource extends Resource
                     ->icon('heroicon-o-arrow-right-on-rectangle')
                     ->color('success')
                     ->action(function (Attendance $record) {
-                        $record->update([
-                            'check_out' => now(),
-                            'status' => AttendanceStatus::RETIRADO,
-                        ]);
-
-                        $tutorMessageService = app(TutorMessageService::class);
-                        $tutorMessageService->sendExitMessage($record->contact, $record->kid);
+                        app(AttendanceNotificationService::class)->registerExit($record);
 
                         \Filament\Notifications\Notification::make()
                             ->title('Salida registrada')
