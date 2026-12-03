@@ -80,8 +80,10 @@ repetidos.
 | `GET /attendance` | `attendance:read` | 200 `{attendance: [<fila>], total}` (filtros `date`, `from`+`to`, `kid_id`) |
 | `POST /attendance` | `attendance:write` | 201 `{...<asistencia>, notified}` · 409 · 422 |
 | `PATCH /attendance/{id}` | `attendance:write` | 200 `{...<asistencia>, notified}` · 409 · 422 |
+| `POST /attendance/{id}/assistance` | `attendance:write` | 200 `{...<asistencia>, contact}` · 409 · 429 |
 
-`<asistencia>` = `{id, kid_id, contact_id, check_in, check_out (Y-m-d H:i), status, service, observations}`.
+`<asistencia>` = `{id, kid_id, contact_id, check_in, check_out (Y-m-d H:i), status, service, observations, assistance_requests}`
+(`assistance_requests`: cuántas veces se le pidió asistencia al tutor en esta reunión).
 
 `<fila>` = `{id, kid_id, kid, contact_id, contact, check_in, check_out, status, service, observations}`
 (`kid` y `contact` son los nombres completos).
@@ -136,3 +138,17 @@ WhatsApp (ni bienvenida, ni entrada, ni cumpleaños, ni salida) y responde
   registra con `check_out`); `en_clase`/`notificado` en una cerrada, o junto con
   `check_out` → 422 en `status`. Ninguna asistencia queda `retirado` sin salida.
 - Un 409 o 422 no escribe nada ni manda WhatsApp (y no trae `notified`).
+
+**POST /attendance/{id}/assistance** — sin cuerpo. El botón "Avisar" de la app: lo mismo
+que "Notificar" del panel. Manda el mensaje de asistencia (plantilla `assistance` de
+Mensajes al Tutor) al contacto de la asistencia y suma 1 a `assistance_requests`.
+- 200 `{...<asistencia>, contact}`: `assistance_requests` ya incluye este aviso y
+  `contact` es el nombre completo de a quien se avisó.
+- Si el niño ya salió (la asistencia tiene `check_out`) → 409
+  `{"message": "Sofía Castro ya salió; no se puede avisar."}`.
+- Si no hay mensaje de asistencia activo → 409
+  `{"message": "No hay mensaje de asistencia activo. Actívalo en Mensajes al Tutor."}`.
+- Un aviso por asistencia cada **30 segundos** (contra el doble toque): antes de eso → 429
+  `{"message": "Ya se avisó al tutor hace un momento; espera antes de volver a avisar.", "retry_after": segundos}`
+  con el encabezado `Retry-After`. Es por asistencia: avisar por otro niño no espera.
+- Un 404, 409 o 429 no manda WhatsApp ni cuenta; un 409 tampoco gasta la espera.

@@ -4,11 +4,14 @@ namespace App\Http\Controllers\Api;
 
 use App\Enums\AttendanceStatus;
 use App\Enums\ServiceTime;
+use App\Enums\TutorMessageType;
 use App\Http\Controllers\Controller;
 use App\Models\Attendance;
 use App\Models\Kid;
+use App\Models\TutorMessage;
 use App\Services\AttendanceNotificationService;
 use App\Services\AttendanceScannerService;
+use App\Services\TutorMessageService;
 use Closure;
 use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\JsonResponse;
@@ -36,6 +39,12 @@ class AttendanceController extends Controller
      * La columna observations es TEXT: 65535 bytes, no caracteres.
      */
     private const OBSERVATIONS_MAX_BYTES = 65535;
+
+    /**
+     * Segundos entre dos avisos de asistencia de la misma asistencia: un doble toque
+     * en "Avisar" no le manda dos WhatsApp al tutor.
+     */
+    private const ASSISTANCE_COOLDOWN_SECONDS = 30;
 
     public function __construct(
         protected AttendanceScannerService $scannerService,
@@ -143,6 +152,50 @@ class AttendanceController extends Controller
     }
 
     /**
+     * El botón "Avisar" de la app: lo mismo que "Notificar" del panel. Manda el
+     * mensaje de asistencia al contacto de la asistencia y lo cuenta en
+     * assistance_requests. No avisa si el niño ya salió ni si el mensaje de asistencia
+     * está inactivo (como el panel, se revisa antes para no contar algo que no salió).
+     * Un aviso por asistencia cada ASSISTANCE_COOLDOWN_SECONDS; el resto es 429.
+     */
+    public function assistance(int $id): JsonResponse
+    {
+        $attendance = Attendance::with(['kid', 'contact'])->findOrFail($id);
+        $kid = $attendance->kid;
+        $contact = $attendance->contact;
+
+        if ($attendance->check_out) {
+            return response()->json(['message' => "{$kid?->full_name} ya salió; no se puede avisar."], 409);
+        }
+
+        if (! $kid || ! $contact) {
+            return response()->json(['message' => 'La asistencia no tiene niño o contacto; no se puede avisar.'], 409);
+        }
+
+        if (! TutorMessage::findByLabel(TutorMessageType::ASSISTANCE->value)) {
+            return response()->json(['message' => 'No hay mensaje de asistencia activo. Actívalo en Mensajes al Tutor.'], 409);
+        }
+
+        // Cache::add es atómico: de dos toques simultáneos solo uno guarda la clave y avisa.
+        $key = "attendance:assistance:{$attendance->id}";
+        $availableAt = now()->addSeconds(self::ASSISTANCE_COOLDOWN_SECONDS)->getTimestamp();
+
+        if (! Cache::add($key, $availableAt, self::ASSISTANCE_COOLDOWN_SECONDS)) {
+            $retryAfter = max(1, (int) Cache::get($key, $availableAt) - now()->getTimestamp());
+
+            return response()->json([
+                'message' => 'Ya se avisó al tutor hace un momento; espera antes de volver a avisar.',
+                'retry_after' => $retryAfter,
+            ], 429, ['Retry-After' => (string) $retryAfter]);
+        }
+
+        app(TutorMessageService::class)->sendAssistanceMessage($contact, $kid);
+        $attendance->recordAssistanceRequest();
+
+        return response()->json([...$this->present($attendance), 'contact' => $contact->full_name]);
+    }
+
+    /**
      * Un valor con zona se convierte a la hora de la app; sin zona ya es hora de la app.
      */
     private function parseAppTime(string $value): Carbon
@@ -239,6 +292,7 @@ class AttendanceController extends Controller
             'status' => $attendance->status?->value,
             'service' => $attendance->service?->value,
             'observations' => $attendance->observations,
+            'assistance_requests' => (int) $attendance->assistance_requests,
         ];
     }
 }
