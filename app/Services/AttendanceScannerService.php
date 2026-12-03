@@ -91,9 +91,7 @@ class AttendanceScannerService
 
             return [
                 'success' => true,
-                'message' => $isInside
-                    ? 'Ya existe registro para '.$kid->full_name.'. Mensaje de asistencia enviado.'
-                    : $kid->full_name.' ya asistió a '.$service->getLabel().'. Mensaje de asistencia enviado.',
+                'message' => $this->alreadyRegisteredMessage($kid, $serviceAttendance).' Mensaje de asistencia enviado.',
                 'kid' => $kid,
                 'action' => 'assistance',
                 'has_active_attendance' => $isInside,
@@ -254,6 +252,18 @@ class AttendanceScannerService
             ->whereDate('check_in', Carbon::today())
             ->where('service', $service)
             ->first();
+    }
+
+    /**
+     * Why a kid cannot enter the same service twice in a day: still inside, or
+     * already attended (and left). Without the attendance (another check-in is
+     * still being registered) the kid counts as inside.
+     */
+    public function alreadyRegisteredMessage(Kid $kid, ?Attendance $serviceAttendance): string
+    {
+        return $serviceAttendance?->check_out === null
+            ? 'Ya existe registro para '.$kid->full_name.'.'
+            : $kid->full_name.' ya asistió a '.$serviceAttendance->service->getLabel().'.';
     }
 
     /**
