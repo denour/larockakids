@@ -44,8 +44,12 @@ class AuthController extends Controller
             return $this->issueToken($user, $credentials['device_name']);
         }
 
-        // Sin tipo, filament-2fa asume correo; lo mismo aquí.
-        $method = $user->two_factor_type ?? TwoFactorType::email;
+        // SendOTP::via() de filament-2fa solo manda correo con tipo `email`; con
+        // cualquier otro (NULL, o `phone`, deshabilitado) no sale nada, así que
+        // el código es el de la app autenticadora.
+        $method = $user->two_factor_type === TwoFactorType::email
+            ? TwoFactorType::email
+            : TwoFactorType::authenticator;
 
         $challenge = Str::random(64);
         $expiresAt = now()->addMinutes(self::CHALLENGE_TTL_MINUTES);
@@ -53,7 +57,6 @@ class AuthController extends Controller
             'user_id' => $user->id,
             'device_name' => $credentials['device_name'],
             'method' => $method->value,
-            'failures' => 0,
             'expires_at' => $expiresAt->getTimestamp(),
         ], $expiresAt);
 
@@ -78,27 +81,41 @@ class AuthController extends Controller
         ]);
 
         $key = $this->challengeKey($input['challenge']);
+        $claimKey = $key.':claimed';
+        $failuresKey = $key.':failures';
+        $ttlSeconds = self::CHALLENGE_TTL_MINUTES * 60;
 
-        // Se saca del caché antes de verificar: un reto nunca se canjea dos veces.
-        $pending = Cache::pull($key);
-        $user = $pending ? User::find($pending['user_id']) : null;
+        // Reclamo atómico y sin espera, antes de leer el reto o gastar un código:
+        // solo una petición lo evalúa a la vez y la otra pierde ya. El reclamo se
+        // suelta únicamente tras un fallo que no lo mata; canjeado o muerto, se queda.
+        if (! Cache::add($claimKey, true, $ttlSeconds)) {
+            return response()->json(['message' => 'El reto expiró. Vuelve a iniciar sesión.'], 422);
+        }
+
+        // Los fallos viven fuera del reto: reescribir el reto no los borra.
+        $pending = Cache::get($key);
+        $isAlive = is_array($pending)
+            && $pending['expires_at'] > now()->getTimestamp()
+            && (int) Cache::get($failuresKey, 0) < self::CHALLENGE_MAX_FAILURES;
+        $user = $isAlive ? User::find($pending['user_id']) : null;
 
         if (! $user) {
             return response()->json(['message' => 'El reto expiró. Vuelve a iniciar sesión.'], 422);
         }
 
         if (! $this->passesChallenge($user, $input['code'] ?? null, $input['recovery_code'] ?? null)) {
-            $pending['failures']++;
+            Cache::add($failuresKey, 0, $ttlSeconds);
 
-            // Vuelve al caché con lo que le quedaba de vida; al quinto fallo ya no vuelve.
-            $secondsLeft = $pending['expires_at'] - now()->getTimestamp();
-
-            if ($pending['failures'] < self::CHALLENGE_MAX_FAILURES && $secondsLeft > 0) {
-                Cache::put($key, $pending, $secondsLeft);
+            if ((int) Cache::increment($failuresKey) < self::CHALLENGE_MAX_FAILURES) {
+                Cache::forget($claimKey);
+            } else {
+                Cache::forget($key);
             }
 
             return response()->json(['message' => 'Código incorrecto.'], 422);
         }
+
+        Cache::forget($key);
 
         return $this->issueToken($user, $pending['device_name']);
     }

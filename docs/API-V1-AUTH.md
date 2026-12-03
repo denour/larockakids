@@ -44,6 +44,8 @@ cubre solo autenticación y permisos; los endpoints de cada recurso van en la si
   - El reto vive 5 minutos (en caché, guardado por su hash) y guarda user_id, device_name y método.
   - Método `email`: se envía al usuario el código por correo, igual que lo hace el panel
     (reusar el mecanismo de `vormkracht10/filament-2fa` v2.1.7, no reinventarlo).
+  - Solo `two_factor_type = email` es método `email`. Sin tipo (NULL) o con cualquier otro
+    (`phone` está deshabilitado y SendOTP no manda nada) → `authenticator`, sin correo.
 
 **POST /two-factor** — body: `challenge` + (`code` | `recovery_code`).
 - Correcto → 201 con la misma forma que el login sin 2FA. El reto se consume (un solo uso).
