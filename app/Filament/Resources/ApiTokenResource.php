@@ -44,6 +44,8 @@ class ApiTokenResource extends Resource
         return $table
             ->columns([
                 Tables\Columns\TextColumn::make('name')->searchable(),
+                Tables\Columns\TextColumn::make('user.name')
+                    ->label('Owner'),
                 Tables\Columns\TextColumn::make('abilities')
                     ->badge()
                     ->formatStateUsing(fn ($state) => is_array($state) ? implode(', ', $state) : $state),

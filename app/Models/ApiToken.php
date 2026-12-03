@@ -2,12 +2,16 @@
 
 namespace App\Models;
 
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\Eloquent\MassPrunable;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Str;
 
 class ApiToken extends Model
 {
+    use MassPrunable;
+
     /**
      * Permisos que puede llevar un token. Cada ruta de la API y el servidor MCP
      * exigen uno; '*' los cubre todos.
@@ -97,6 +101,17 @@ class ApiToken extends Model
     public function isExpired(): bool
     {
         return $this->expires_at && $this->expires_at->isPast();
+    }
+
+    /**
+     * `model:prune` borra los tokens personales vencidos (misma regla que
+     * isExpired()). Los de app nunca se borran solos.
+     *
+     * @return Builder<static>
+     */
+    public function prunable(): Builder
+    {
+        return static::whereNotNull('user_id')->where('expires_at', '<', now());
     }
 
     public function hasAbility(string $ability): bool
