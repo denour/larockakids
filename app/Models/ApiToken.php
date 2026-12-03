@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Support\Str;
 
 class ApiToken extends Model
@@ -21,6 +22,11 @@ class ApiToken extends Model
         'attendance:write' => 'Attendance MCP (check-in/out, notify tutors)',
         'export' => 'Export Data',
     ];
+
+    /**
+     * Días que vive un token personal (el que se crea al hacer login en la API).
+     */
+    public const PERSONAL_TOKEN_DAYS = 30;
 
     protected $fillable = ['name', 'token', 'abilities', 'expires_at'];
 
@@ -46,9 +52,46 @@ class ApiToken extends Model
         return ['token' => $token, 'plain_token' => $plainToken];
     }
 
+    /**
+     * Token personal de un usuario, creado al iniciar sesión desde la API. Lleva
+     * acceso total porque hoy todo usuario del panel es administrador.
+     *
+     * @return array{token: static, plain_token: string}
+     */
+    public static function generateForUser(User $user, string $deviceName): array
+    {
+        $plainToken = Str::random(48);
+
+        $token = new static([
+            'name' => $deviceName,
+            'token' => hash('sha256', $plainToken),
+            'abilities' => ['*'],
+            'expires_at' => now()->addDays(static::PERSONAL_TOKEN_DAYS),
+        ]);
+        $token->user()->associate($user);
+        $token->save();
+
+        return ['token' => $token, 'plain_token' => $plainToken];
+    }
+
     public static function findByPlainToken(string $plainToken): ?static
     {
         return static::where('token', hash('sha256', $plainToken))->first();
+    }
+
+    /**
+     * Dueño de un token personal; los tokens de app (creados en el panel) no tienen.
+     *
+     * @return BelongsTo<User, $this>
+     */
+    public function user(): BelongsTo
+    {
+        return $this->belongsTo(User::class);
+    }
+
+    public function isPersonal(): bool
+    {
+        return $this->user_id !== null;
     }
 
     public function isExpired(): bool
@@ -63,6 +106,6 @@ class ApiToken extends Model
 
     public function markAsUsed(): void
     {
-        $this->update(['last_used_at' => now()]);
+        $this->forceFill(['last_used_at' => now()])->save();
     }
 }
