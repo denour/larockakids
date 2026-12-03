@@ -189,3 +189,53 @@ function assertPersonalTokenIssued(\Illuminate\Testing\TestResponse $response, \
 
     return $token;
 }
+
+/*
+|--------------------------------------------------------------------------
+| API v1 — escritura de niños, contactos y asistencias
+|--------------------------------------------------------------------------
+*/
+
+/**
+ * Token de app (sin usuario) con los permisos dados, en claro.
+ *
+ * @param  array<int, string>  $abilities
+ */
+function apiTokenWith(array $abilities): string
+{
+    return \App\Models\ApiToken::generate('Escritorio', $abilities)['plain_token'];
+}
+
+/**
+ * Niño sin contactos ni alergias. KidFactory::configure() le cuelga contactos y
+ * alergias al azar al crear (y fabrica 5 de cada uno si no hay), lo que ensucia
+ * listas, conteos y comparaciones exactas; make() + save() se salta ese gancho.
+ */
+function bareKid(array $attributes = []): \App\Models\Kid
+{
+    $kid = \App\Models\Kid::factory()->make($attributes);
+    $kid->save();
+
+    return $kid;
+}
+
+/**
+ * Sustituye marcadores ('{kid}', '{contact}', …) por ids reales en rutas y cuerpos
+ * de los datasets, que se definen antes de que exista la base.
+ *
+ * @param  array<string, int>  $ids
+ */
+function withIds(string|array $value, array $ids): string|array
+{
+    if (is_string($value)) {
+        return strtr($value, array_map('strval', $ids));
+    }
+
+    array_walk_recursive($value, function (&$item) use ($ids) {
+        if (is_string($item) && array_key_exists($item, $ids)) {
+            $item = $ids[$item];
+        }
+    });
+
+    return $value;
+}
