@@ -98,6 +98,34 @@ test('it can update a contact', function () {
     expect($contact->fresh()->first_name)->toBe($newFirstName);
 });
 
+test('the saving hook leaves the phone alone when only the international code changes', function () {
+    // PR #10 review: the hook used to strip any code-shaped prefix on EVERY save, so
+    // changing the code to '66' turned 6641234567 into 41234567.
+    $contact = Contact::factory()->create(['phone' => '6641234567', 'international_code' => '52']);
+
+    $contact->update(['international_code' => '66']);
+
+    expect($contact->fresh()->phone)->toBe('6641234567')
+        ->and($contact->fresh()->international_code)->toBe('66');
+});
+
+test('the saving hook leaves a stored phone alone when an unrelated field changes', function () {
+    $contact = Contact::factory()->create(['phone' => '6641234567', 'international_code' => '52']);
+    DB::table('contacts')->where('id', $contact->id)->update(['phone' => '526641234567']);
+
+    $contact->refresh()->update(['email' => 'otro.correo@example.com']);
+
+    expect($contact->fresh()->phone)->toBe('526641234567');
+});
+
+test('the saving hook still cleans the phone when the phone changes', function () {
+    $contact = Contact::factory()->create(['phone' => '6641234567', 'international_code' => '52']);
+
+    $contact->update(['phone' => '+52 664-000-1111']);
+
+    expect($contact->fresh()->phone)->toBe('6640001111');
+});
+
 test('it can delete a contact', function () {
     $contact = Contact::factory()->create();
 

@@ -77,6 +77,62 @@ test('GET /contacts?q= busca por nombre, apellidos o teléfono', function (strin
     'q vacío lista todo' => ['', ['mariana', 'jorge', 'pedro']],
 ]);
 
+// Revisión del PR #10 — búsqueda por teléfono. Contrato:
+// - Si `q` trae dígitos, se comparan SOLO sus dígitos (sin espacios, guiones, paréntesis
+//   ni '+') contra el teléfono guardado y contra lada + teléfono (international_code.phone).
+// - Un `q` sin dígitos no busca en el teléfono (sus "dígitos" vacíos no coinciden con todo).
+// - '%' y '_' son texto literal, no comodines de LIKE.
+// - Nombre y apellidos se siguen buscando como antes.
+
+/**
+ * @return array<string, int>
+ */
+function phoneSearchContacts(): array
+{
+    return [
+        'rosa' => Contact::factory()->create(['first_name' => 'Rosa', 'last_name' => 'Pérez', 'phone' => '6641234567', 'international_code' => '52'])->id,
+        'jorge' => Contact::factory()->create(['first_name' => 'Jorge', 'last_name' => 'Martinez', 'phone' => '6649998888', 'international_code' => '52'])->id,
+        'ana' => Contact::factory()->create(['first_name' => 'Ana', 'last_name' => 'Lopez', 'phone' => '5546641230', 'international_code' => '1'])->id,
+    ];
+}
+
+test('GET /contacts?q= encuentra el teléfono escrito con espacios, guiones, paréntesis o lada', function (string $q, array $expected) {
+    $ids = phoneSearchContacts();
+
+    $response = $this->withToken(apiTokenWith(['kids:read']))
+        ->getJson('/api/v1/contacts?q='.urlencode($q))
+        ->assertOk()
+        ->assertJsonPath('total', count($expected));
+
+    expect(collect($response->json('contacts'))->pluck('id')->all())
+        ->toEqualCanonicalizing(array_map(fn (string $name) => $ids[$name], $expected));
+})->with([
+    'con espacio' => ['664 123', ['rosa', 'ana']],
+    'con guiones' => ['664-123-4567', ['rosa']],
+    'con lada y +' => ['+52 664 123 4567', ['rosa']],
+    'con paréntesis' => ['(664) 999-8888', ['jorge']],
+    'con lada de otro país' => ['+1 554 664', ['ana']],
+    'dígitos seguidos' => ['99988', ['jorge']],
+    'número que no existe' => ['664 000 0000', []],
+    'por nombre' => ['rosa', ['rosa']],
+    'por apellido' => ['martinez', ['jorge']],
+]);
+
+test('GET /contacts?q= trata % y _ como texto, no como comodines', function (string $q) {
+    phoneSearchContacts();
+
+    $this->withToken(apiTokenWith(['kids:read']))
+        ->getJson('/api/v1/contacts?q='.urlencode($q))
+        ->assertOk()
+        ->assertExactJson(['contacts' => [], 'total' => 0]);
+})->with([
+    'solo %' => ['%'],
+    'solo _' => ['_'],
+    '_ en medio del teléfono' => ['664_234567'],
+    '% en medio del teléfono' => ['664%4567'],
+    'sin dígitos ni letras' => ['-'],
+]);
+
 // =============================================================
 // GET /contacts/{id}
 // =============================================================
@@ -249,6 +305,40 @@ test('PATCH /contacts/{id} limpia el teléfono y normaliza el nombre nuevos', fu
     expect($contact->phone)->toBe('6640001111')
         ->and($contact->last_name)->toBe('del Val');
 });
+
+// Revisión del PR #10 — el teléfono solo se vuelve a limpiar cuando cambia el teléfono.
+// Cambiar la lada (u otro campo) no recorta el teléfono guardado.
+test('PATCH /contacts/{id} sin phone no recorta el teléfono guardado', function (array $stored, array $payload, array $expected) {
+    $contact = Contact::factory()->create(['first_name' => 'Rosa', 'phone' => '6641234567', 'international_code' => '52']);
+    // Lo guardado se fija sin pasar por el modelo: es el estado de partida, no lo que se prueba.
+    \Illuminate\Support\Facades\DB::table('contacts')->where('id', $contact->id)->update($stored);
+
+    $this->withToken(apiTokenWith(['kids:write']))
+        ->patchJson("/api/v1/contacts/{$contact->id}", $payload)
+        ->assertOk()
+        ->assertJsonPath('phone', $expected['phone'])
+        ->assertJsonPath('international_code', $expected['international_code']);
+
+    $contact->refresh();
+    expect($contact->phone)->toBe($expected['phone'])
+        ->and($contact->international_code)->toBe($expected['international_code']);
+})->with([
+    'solo la lada, que coincide con el inicio del teléfono' => [
+        ['phone' => '6641234567', 'international_code' => '52'],
+        ['international_code' => '66'],
+        ['phone' => '6641234567', 'international_code' => '66'],
+    ],
+    'solo el nombre, con lada que coincide con el inicio del teléfono' => [
+        ['phone' => '6641234567', 'international_code' => '66'],
+        ['first_name' => 'Rosalba'],
+        ['phone' => '6641234567', 'international_code' => '66'],
+    ],
+    'solo el correo' => [
+        ['phone' => '6641234567', 'international_code' => '66'],
+        ['email' => 'rosa.perez@example.com'],
+        ['phone' => '6641234567', 'international_code' => '66'],
+    ],
+]);
 
 test('PATCH /contacts/{id} rechaza datos inválidos con 422 y no cambia nada', function (array $payload, string $errorKey) {
     $contact = Contact::factory()->create(['first_name' => 'Rosa', 'phone' => '6641234567', 'international_code' => '52', 'email' => 'rosa@example.com']);
