@@ -28,6 +28,7 @@ Route::prefix('v1')->group(function () {
     Route::get('/attendance', [QueryController::class, 'attendance'])->middleware('api.auth:attendance:read');
     Route::post('/attendance', [AttendanceController::class, 'store'])->middleware('api.auth:attendance:write');
     Route::patch('/attendance/{id}', [AttendanceController::class, 'update'])->whereNumber('id')->middleware('api.auth:attendance:write');
+    Route::post('/attendance/{id}/assistance', [AttendanceController::class, 'assistance'])->whereNumber('id')->middleware('api.auth:attendance:write');
     Route::get('/export/kids', [QueryController::class, 'exportKids'])->middleware('api.auth:export');
 });
 
